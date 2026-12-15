@@ -7,6 +7,8 @@ import math
 import secrets
 import hmac
 import re
+import threading
+import time
 from urllib.parse import urlsplit
 from flask import abort, render_template_string
 from werkzeug.utils import secure_filename
@@ -35,6 +37,62 @@ ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
 
 # System Settings (Feature in program instead of DB)
 LOW_STOCK_THRESHOLD = 10
+
+# Failed-login guard. After MAX_FAILED_LOGINS wrong passwords for the same
+# username from the same address, that pair is refused for FAILED_LOGIN_WINDOW
+# seconds, so nobody can sit at the login page guessing passwords. A correct
+# password clears the count straight away.
+MAX_FAILED_LOGINS = int(os.environ.get("MAX_FAILED_LOGINS", "5"))
+FAILED_LOGIN_WINDOW = int(os.environ.get("FAILED_LOGIN_WINDOW_SECONDS", "900"))
+MAX_TRACKED_LOGINS = 2000
+
+_failed_logins = {}
+_failed_logins_lock = threading.Lock()
+
+
+def client_address():
+    """The visitor's address, as far as the proxy in front tells us."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    first = forwarded.split(",")[0].strip()
+    return first or request.remote_addr or "unknown"
+
+
+def login_attempt_key(username, address=None):
+    return (address or client_address()) + "|" + (username or "").strip().lower()
+
+
+def _recent_failures(key, now):
+    failures = [t for t in _failed_logins.get(key, []) if now - t < FAILED_LOGIN_WINDOW]
+    if failures:
+        _failed_logins[key] = failures
+    else:
+        _failed_logins.pop(key, None)
+    return failures
+
+
+def login_locked_for(key):
+    """Seconds this username and address must still wait; 0 when allowed."""
+    now = time.monotonic()
+    with _failed_logins_lock:
+        failures = _recent_failures(key, now)
+        if len(failures) < MAX_FAILED_LOGINS:
+            return 0
+        return max(1, int(round(FAILED_LOGIN_WINDOW - (now - failures[0]))))
+
+
+def record_login_failure(key):
+    now = time.monotonic()
+    with _failed_logins_lock:
+        failures = _recent_failures(key, now)
+        failures.append(now)
+        _failed_logins[key] = failures
+        while len(_failed_logins) > MAX_TRACKED_LOGINS:
+            _failed_logins.pop(next(iter(_failed_logins)), None)
+
+
+def clear_login_failures(key):
+    with _failed_logins_lock:
+        _failed_logins.pop(key, None)
 
 def get_db_connection():
     # Database settings come from environment variables so no credentials live in code.
@@ -197,6 +255,12 @@ def login():
     if request.method == "POST":
         username = request.form["username"]
         password = request.form["password"]
+        attempt_key = login_attempt_key(username)
+        wait = login_locked_for(attempt_key)
+        if wait:
+            minutes = max(1, wait // 60 + 1)
+            flash(f"Too many failed attempts. Try again in {minutes} minute(s).", "error")
+            return redirect(url_for("login"))
         db = get_db_connection()
         cursor = db.cursor(dictionary=True)
         cursor.execute("SELECT * FROM users WHERE USERNAME=%s", (username,))
@@ -215,6 +279,7 @@ def login():
                     db.commit()
             
             if is_valid:
+                clear_login_failures(attempt_key)
                 session.clear()
                 session["username"] = username
                 cursor.close()
@@ -223,6 +288,7 @@ def login():
         
         cursor.close()
         db.close()
+        record_login_failure(attempt_key)
         flash("Invalid credentials", "error")
         return redirect(url_for("login"))
     return render_template("login.html")

@@ -130,11 +130,23 @@ After that, every `git push` to the connected branch redeploys automatically. Tw
 
 ## Testing
 
-The project includes a Python testing file:
+The project includes offline test files. They never connect to the real
+database:
 
 ```text
-test_id_logic.py
+test_id_logic.py       id and reference-number logic
+test_security.py       CSRF, server-side prices, size limits, headers
+test_login_lockout.py  the failed-login guard
 ```
+
+Run them with `python -m pytest`.
+
+## Login protection
+
+Five wrong passwords for the same username from the same address lock that
+pair out for 15 minutes (`MAX_FAILED_LOGINS` and `FAILED_LOGIN_WINDOW_SECONDS`
+change both). A correct password clears the count. The counters live in the
+running server's memory, so a restart resets them.
 
 ## Authors
 
